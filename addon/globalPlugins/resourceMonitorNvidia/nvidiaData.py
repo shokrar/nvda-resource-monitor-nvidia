@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Russian reports for the NVIDIA Monitor gestures. Call getReport off NVDA's UI thread."""
 
+import math
 import os
 import re
 import subprocess
@@ -39,7 +40,8 @@ COMMANDS = {action: (item[0], item[1]) for action, item in _ITEMS.items()}
 
 _UNITS = {
 	"%": ("процент", "процента", "процентов"),
-	"MiB": ("мебибайт", "мебибайта", "мебибайт"),
+	"MiB": ("мегабайт", "мегабайта", "мегабайт"),
+	"GiB": ("гигабайт", "гигабайта", "гигабайт"),
 	"W": ("ватт", "ватта", "ватт"),
 	"MHz": ("мегагерц", "мегагерца", "мегагерц"),
 	"C": ("градус Цельсия", "градуса Цельсия", "градусов Цельсия"),
@@ -78,7 +80,8 @@ def _run(*args: str) -> str:
 
 def _quantity(value: float, unit: str) -> str:
 	number = f"{value:.2f}".rstrip("0").rstrip(".")
-	n = abs(int(value))
+	# Choose the grammatical form of the spoken, rounded number.
+	n = abs(int(number.partition(".")[0]))
 	if "." in number:
 		form = 1
 	elif 11 <= n % 100 <= 14:
@@ -90,6 +93,19 @@ def _quantity(value: float, unit: str) -> str:
 	else:
 		form = 2
 	return f"{number.replace('.', ',')} {_UNITS[unit][form]}"
+
+
+def formatMemory(mib: float) -> str:
+	"""Speak memory in Russian, switching to gigabytes at 1024 megabytes."""
+	try:
+		value = float(mib)
+	except (TypeError, ValueError, OverflowError):
+		return _UNAVAILABLE
+	if not math.isfinite(value) or value < 0:
+		return _UNAVAILABLE
+	if value >= 1024:
+		return _quantity(value / 1024, "GiB")
+	return _quantity(value, "MiB")
 
 
 def _format(raw: str, unit: str, fahrenheit: bool) -> str:
@@ -105,6 +121,8 @@ def _format(raw: str, unit: str, fahrenheit: bool) -> str:
 	if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", raw):
 		return _UNAVAILABLE
 	value = float(raw)
+	if unit == "MiB":
+		return formatMemory(value)
 	if unit == "C" and fahrenheit:
 		value, unit = value * 9 / 5 + 32, "F"
 	return _quantity(value, unit)
@@ -129,7 +147,7 @@ def _computeReport(action: str, label: str) -> str:
 		return f"{label} {len(pids)}."
 	if not pids:
 		return "Активных процессов CUDA нет."
-	return f"{label} {_quantity(total, 'MiB')}."
+	return f"{label} {formatMemory(total)}."
 
 
 def _readValues(field: str, unit: str) -> list[str]:

@@ -20,10 +20,13 @@ class GpuTelemetry:
 	utilization: str
 	# None when the provider cannot read temperature (for example, the generic WDDM provider).
 	temperature: str | None
-	memoryUsed: str
-	memoryTotal: str
+	# NVIDIA reports strings in MiB. WDDM counters return bytes, converted to MiB here.
+	memoryUsed: str | float | None
+	memoryTotal: str | float | None
 	# PCI vendor ID, used to avoid listing one GPU through two providers.
 	vendorId: int = 0
+	sharedUsed: float | None = None
+	sharedLimit: float | None = None
 
 
 # Prevents a conhost.exe console window from flashing on screen when running
@@ -149,9 +152,6 @@ _PDH_MORE_DATA = 0x800007D2
 _PDH_CSTATUS_VALID_DATA = 0
 _PDH_CSTATUS_NEW_DATA = 1
 _DXGI_ADAPTER_FLAG_SOFTWARE = 2
-# Adapters with less dedicated memory than this (typically integrated GPUs) are reported
-# against shared system memory instead.
-_MIN_DEDICATED_BYTES = 512 * 1024 * 1024
 # Utilization counters are rates, so two samples this far apart are needed.
 _SAMPLE_INTERVAL = 0.2
 
@@ -357,23 +357,22 @@ class WddmGpuProvider(BaseGpuProvider):
 		items: list[GpuTelemetry] = []
 		for adapter in adapters:
 			engines = engineTotals.get(adapter.luid)
-			if engines is None and adapter.luid not in dedicatedUsage:
+			if engines is None and adapter.luid not in dedicatedUsage and adapter.luid not in sharedUsage:
 				# Windows reports nothing for this adapter (for example, a powered-off discrete GPU).
 				continue
 			utilization = min(100.0, max(engines.values())) if engines else 0.0
-			if adapter.dedicatedBytes >= _MIN_DEDICATED_BYTES:
-				usedBytes = dedicatedUsage.get(adapter.luid, 0.0)
-				totalBytes = adapter.dedicatedBytes
-			else:
-				usedBytes = sharedUsage.get(adapter.luid, 0.0) + dedicatedUsage.get(adapter.luid, 0.0)
-				totalBytes = adapter.sharedBytes + adapter.dedicatedBytes
+			# SharedSystemMemory is an upper limit on borrowing RAM, never VRAM capacity.
+			dedicated = dedicatedUsage.get(adapter.luid)
+			shared = sharedUsage.get(adapter.luid)
 			items.append(
 				GpuTelemetry(
 					utilization=str(round(utilization)),
 					temperature=None,
-					memoryUsed=str(round(usedBytes / mib)),
-					memoryTotal=str(round(totalBytes / mib)),
+					memoryUsed=dedicated / mib if dedicated is not None else None,
+					memoryTotal=adapter.dedicatedBytes / mib if adapter.dedicatedBytes else None,
 					vendorId=adapter.vendorId,
+					sharedUsed=shared / mib if shared is not None else None,
+					sharedLimit=adapter.sharedBytes / mib if adapter.sharedBytes else None,
 				)
 			)
 		return items

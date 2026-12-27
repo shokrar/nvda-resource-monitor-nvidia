@@ -81,9 +81,9 @@ class NvidiaTests(unittest.TestCase):
 			("version_bios", "vbios_version", "01.02.AB", "01.02.AB"),
 			("carga", "utilization.gpu", "100", "100 процентов"),
 			("carga_memoria", "utilization.memory", "11", "11 процентов"),
-			("memoria_libre", "memory.free", "101", "101 мебибайт"),
-			("memoria_usada", "memory.used", "2", "2 мебибайта"),
-			("memoria_total", "memory.total", "4096", "4096 мебибайт"),
+			("memoria_libre", "memory.free", "101", "101 мегабайт"),
+			("memoria_usada", "memory.used", "2", "2 мегабайта"),
+			("memoria_total", "memory.total", "4096", "4 гигабайта"),
 			("temperatura", "temperature.gpu", "41", "41 градус Цельсия"),
 			("consumo", "power.draw", "12.50", "12,5 ватта"),
 			("limite_energia", "power.limit", "250.00", "250 ватт"),
@@ -100,6 +100,41 @@ class NvidiaTests(unittest.TestCase):
 			with self.subTest(action=action):
 				self.assertEqual(self.report(action, raw), f"{nvidia.COMMANDS[action][1]} {spoken}.")
 				self.assertEqual(self.runSmi.call_args.args[0][1:], [f"--query-gpu={field}", CSV])
+
+	def test_memory_units_rounding_and_grammar(self):
+		cases = (
+			(0, "0 мегабайт"),
+			(1, "1 мегабайт"),
+			(3.25, "3,25 мегабайта"),
+			(12, "12 мегабайт"),
+			(1023, "1023 мегабайта"),
+			(1024, "1 гигабайт"),
+			(1536, "1,5 гигабайта"),
+			(2047, "2 гигабайта"),
+			(5120, "5 гигабайт"),
+			(12000, "11,72 гигабайта"),
+			(12 * 1024, "12 гигабайт"),
+			(21 * 1024, "21 гигабайт"),
+			(24 * 1024, "24 гигабайта"),
+		)
+		for mib, spoken in cases:
+			with self.subTest(mib=mib):
+				self.assertEqual(nvidia.formatMemory(mib), spoken)
+		self.runSmi.assert_not_called()
+
+	def test_memory_commands_use_same_spoken_units(self):
+		self.assertEqual(self.report("memoria_libre", "12000"), "Свободно видеопамяти 11,72 гигабайта.")
+		self.assertEqual(self.report("memoria_usada", "0"), "Занято видеопамяти 0 мегабайт.")
+		self.assertEqual(self.report("memoria_total", "12288"), "Всего видеопамяти 12 гигабайт.")
+		self.assertEqual(self.report("procesos_memoria", "10, 512\n11, 1024"), "Видеопамять процессов CUDA 1,5 гигабайта.")
+
+	def test_missing_or_invalid_memory_is_not_zero(self):
+		for mib in (None, "[N/A]", "N/A", -1, float("inf"), float("nan")):
+			with self.subTest(mib=mib):
+				self.assertEqual(nvidia.formatMemory(mib), "данные недоступны")
+		for action in ("memoria_libre", "memoria_usada", "memoria_total"):
+			with self.subTest(action=action):
+				self.assertIn("данные недоступны", self.report(action, "[N/A]"))
 
 	def test_fahrenheit(self):
 		self.assertEqual(self.report("temperatura", "35", fahrenheit=True), "Температура видеокарты 95 градусов Фаренгейта.")
@@ -136,7 +171,7 @@ class NvidiaTests(unittest.TestCase):
 		data = "10, 25\n 11, 100\n10, 125"
 		self.assertEqual(self.report("cudas", data), "Число процессов CUDA 2.")
 		self.assertEqual(self.runSmi.call_args.args[0][1:], [COMPUTE, CSV])
-		self.assertEqual(self.report("procesos_memoria", data), "Видеопамять процессов CUDA 250 мебибайт.")
+		self.assertEqual(self.report("procesos_memoria", data), "Видеопамять процессов CUDA 250 мегабайт.")
 		self.assertEqual(self.runSmi.call_args.args[0][1:], [COMPUTE, CSV])
 
 	def test_unavailable_wddm_memory_is_not_zero_or_partial(self):

@@ -11,6 +11,7 @@
 from collections.abc import Mapping
 import functools
 import ipaddress
+import math
 import os.path
 import socket
 import threading
@@ -18,9 +19,8 @@ import time
 import winsound
 from ctypes import addressof, byref, POINTER, string_at, wintypes
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import Any
 import api
-import braille
 import config
 import core
 import globalPluginHandler
@@ -28,7 +28,6 @@ import queueHandler
 import scriptHandler
 import speech
 import inputCore
-import tones
 import ui
 import winVersion
 import wx
@@ -59,17 +58,16 @@ MODULE_DIR = os.path.dirname(__file__)
 # The below path is taken if the add-on confspec was not registered properly
 # at add-on install time or missing.
 confspec = {
-	"layerEntryOnFirstPress": "boolean(default=true)",
 	"gpuTempUnit": "string(default=celsius)",
 	"memorySizeUnit": "string(default=alternative)",
 	"wifiStatusNotification": "option('off', 'message', 'sound', 'both', default='both')",
 }
-if "resourceMonitor" not in config.conf.spec:
+# Migrate the pre-1.1 schema, including when the files were updated in place.
+if "resourceMonitor" not in config.conf.spec or "layerEntryOnFirstPress" in config.conf.spec["resourceMonitor"]:
 	config.configSections.registerSection("resourceMonitor", confspec, isBaseOnly=True)
 
-# Memory units/anouncements (RAM/disks/GPU memory)
+# Unit notation for RAM, disk sizes, and network rates
 
-# Styles of size calculation/string composition, do not change!
 # Traditional style, Y, K, M, G, B, ...
 traditional = [
 	(1024.0**10.0, "Q"),
@@ -97,22 +95,15 @@ alternative = [
 	(1024.0**3.0, " GB"),
 	(1024.0**2.0, " MB"),
 	(1024.0**1.0, " KB"),
-	(1024.0**0.0, (" byte", " bytes")),
+	(1024.0**0.0, "байт"),
 ]
 
-# Verbose style: Kilobytes, Megabytes, Gigabytes, ...
+# Full byte unit names, matched to the same binary powers as abbreviated sizes.
 verbose = [
-	(1024.0**10.0, " quettabytes"),
-	(1024.0**9.0, " ronnabytes"),
-	(1024.0**8.0, " yottabytes"),
-	(1024.0**7.0, " zettabytes"),
-	(1024.0**6.0, " exabytes"),
-	(1024.0**5.0, (" petabyte", " petabytes")),
-	(1024.0**4.0, (" terabyte", " terabytes")),
-	(1024.0**3.0, (" gigabyte", " gigabytes")),
-	(1024.0**2.0, (" megabyte", " megabytes")),
-	(1024.0**1.0, (" kilobyte", " kilobytes")),
-	(1024.0**0.0, (" byte", " bytes")),
+	(1024.0**power, prefix + "байт")
+	for power, prefix in reversed(list(enumerate((
+		"", "кило", "мега", "гига", "тера", "пета", "экса", "зетта", "йотта", "ронна", "кветта",
+	))))
 ]
 
 # International Electrotechnical Commission (IEC) style: Ki, Mi, Gi, Ti, ...
@@ -164,16 +155,12 @@ def size(bytes: float, system: list[tuple[float, Any]] = traditional) -> str:
 		if bytes >= factor:
 			break
 	amount = bytes / factor
-	if factor == 1 and isinstance(suffix, tuple):
-		n = round(amount)
-		unit = "байта" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "байт"
-		return f"{n} {unit}"
-	if isinstance(suffix, tuple):
-		singular, multiple = suffix
-		if amount == 1.0:
-			suffix = singular
-		else:
-			suffix = multiple
+	if system is verbose or suffix == "байт":
+		number = f"{amount:.2f}".rstrip("0").rstrip(".")
+		n = int(number.partition(".")[0])
+		if "." in number or (2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14):
+			suffix += "а"
+		return f"{number.replace('.', ',')} {suffix}"
 	if system is alternative:
 		suffix = suffix.translate(str.maketrans("KMGTPEB", "КМГТПЭБ"))
 	return f"{amount:.2F}".replace(".", ",") + suffix
@@ -419,23 +406,36 @@ def formatGpuTemperature(celsiusText: str) -> str:
 		symbol = _("degrees Celsius")
 	return f"{tryTrunk(round(value, 1))} {symbol}"
 
-def formatGpuMemory(usedMibText: str, totalMibText: str) -> str | None:
-	# GPU providers report memory used/total in MiB as text (nvidia-smi's "nounits" output).
+def _memoryNumber(value: str | float | None) -> float | None:
 	try:
-		usedMib = float(usedMibText)
-		totalMib = float(totalMibText)
-	except (TypeError, ValueError):
+		number = float(value)
+	except (ValueError, TypeError, OverflowError):
 		return None
-	if totalMib <= 0:
-		return None
-	usedBytes = usedMib * 1024.0 * 1024.0
-	totalBytes = totalMib * 1024.0 * 1024.0
-	# Translators: Shows GPU memory usage (example: 2.00 GB of 8.00 GB used (25%)).
-	return _("{used} of {total} used ({percent}%)").format(
-		used=size(usedBytes, _getMemorySizeSystem()),
-		total=size(totalBytes, _getMemorySizeSystem()),
-		percent=tryTrunk(round(usedBytes / totalBytes * 100, 1)),
-	)
+	return number if math.isfinite(number) and number >= 0 else None
+
+
+def formatGpuMemory(item: GpuTelemetry) -> str:
+	"""Speak separate pools. Missing counters must not be reported as zero usage."""
+	used, total = _memoryNumber(item.memoryUsed), _memoryNumber(item.memoryTotal)
+	shared, limit = _memoryNumber(item.sharedUsed), _memoryNumber(item.sharedLimit)
+	parts = []
+	if total:
+		if used is None:
+			parts.append(f"Выделенная видеопамять {nvidiaData.formatMemory(total)}, загрузка неизвестна")
+		else:
+			percent = str(tryTrunk(round(used / total * 100, 1))).replace(".", ",")
+			parts.append(
+				f"Выделенная видеопамять. Занято {nvidiaData.formatMemory(used)} ({percent}%). "
+				f"Всего {nvidiaData.formatMemory(total)}"
+			)
+	elif used:
+		parts.append(f"Занято выделенной видеопамяти {nvidiaData.formatMemory(used)}")
+	if limit or shared:
+		current = f"Используется {nvidiaData.formatMemory(shared)}" if shared is not None else "Расход неизвестен"
+		maximum = f". Лимит {nvidiaData.formatMemory(limit)}" if limit else ""
+		parts.append(f"Общая оперативная память. {current}{maximum}")
+	return ". ".join(parts)
+
 
 def getGpuLabels(telemetry: list[GpuTelemetry]) -> list[str]:
 	# Name each GPU after its vendor (for example "Intel GPU") so GPUs can be told apart.
@@ -494,23 +494,6 @@ class ResourceMonitorSettingsPanel(SettingsPanel):
 
 	def makeSettings(self, settingsSizer: wx.BoxSizer) -> None:
 		settingsSizerHelper = guiHelper.BoxSizerHelper(self, sizer=settingsSizer)
-
-		# Translators: Label for a combo box to select the Resource Monitor layer entry modekey presses.
-		layerModeLabelText = _("Lock Resource Monitor &layer when the layer command is pressed:")
-		self._layerModeLabels = [
-			# Translators: Continuous mode (enter layer mode in one press, report resource info, press Escape to exit)
-			_("once"),
-			# Translators: Reporting mode (press layer command, report one resource info, exit immediatley,
-			# press multiple times to lock the layer; default mode)
-			_("repeatedly"),
-		]
-		self.layerModeList = settingsSizerHelper.addLabeledControl(
-			layerModeLabelText,
-			wx.Choice,
-			choices=self._layerModeLabels,
-		)
-		currentIndex = 0 if config.conf["resourceMonitor"].get("layerEntryOnFirstPress", True) else 1
-		self.layerModeList.SetSelection(currentIndex)
 
 		# Translators: Label for a combo box to select the unit used to report GPU temperature.
 		gpuTempUnitLabelText = _("GPU &temperature unit:")
@@ -577,10 +560,6 @@ class ResourceMonitorSettingsPanel(SettingsPanel):
 		self.memorySizeUnitList.SetSelection(currentIndex)
 
 	def onSave(self) -> None:
-		selection = self.layerModeList.GetSelection()
-		if selection == wx.NOT_FOUND:
-			selection = 0  # default is "pressed once"
-		config.conf["resourceMonitor"]["layerEntryOnFirstPress"] = selection == 0
 		selection = self.gpuTempUnitList.GetSelection()
 		if selection == wx.NOT_FOUND:
 			selection = 0
@@ -598,34 +577,11 @@ class ResourceMonitorSettingsPanel(SettingsPanel):
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	# Translators: The gestures category for this add-on in input gestures dialog.
 	scriptCategory = "Монитор ресурсов и NVIDIA"
-	_layerEntryGesture = "kb:NVDA+shift+e"
-	__layerGestures: ClassVar = {
-		"kb:space": "announceResourceSummary",
-		"kb:c": "announceProcessorInfo",
-		"kb:m": "announceRamInfo",
-		"kb:d": "announceDriveInfo",
-		"kb:n": "announceNetworkSpeed",
-		"kb:w": "wlanStatusReport",
-		"kb:o": "announceOSVer",
-		"kb:u": "announceUptime",
-		"kb:g": "announceGpuInfo",
-		"kb:shift+g": "announceGpuMemoryInfo",
-		"kb:escape": "layerExit",
-	}
-	_layerGestureIdentifiers = frozenset(
-		inputCore.normalizeGestureIdentifier(identifier)
-		for identifier in (*__layerGestures, _layerEntryGesture)
-	)
-	_lastExecutedLayerScript = None
-	_layerExpirationTimer = None
 
 	def __init__(self):
 		super().__init__()
 		self._lastReader = None
 		self._lastMessage = ""
-		self._isLayerActive = False
-		# Layer levels: 0 = off, 1 = report only (repeated key press to lock the layer), 2 = layer locked
-		self._layerLevel = 0
 		# Gesture handlers can run on NVDA's input thread while sampling runs on the main thread.
 		self._networkSampleLock = threading.Lock()
 		self._networkSampleToken = 0
@@ -637,7 +593,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# Seed the non-blocking CPU counters so the first report has a baseline.
 		psutil.cpu_percent()
 		psutil.cpu_percent(percpu=True)
-		log.info("resourceMonitorNvidia 1.0.0 initialized, %d NVIDIA commands", len(nvidiaData.COMMANDS))
+		log.info("resourceMonitorNvidia 1.1.0 initialized, %d NVIDIA commands", len(nvidiaData.COMMANDS))
 		NVDASettingsDialog.categoryClasses.append(ResourceMonitorSettingsPanel)
 		if not wlanapiAvailable:
 			self._client_handle = None
@@ -694,67 +650,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			pass
 
 	def _decideExecuteGesture(self, gesture: inputCore.InputGesture) -> bool:
-		"""Exit the command layer before an unrelated gesture is resolved."""
-		if gesture.script != self.script_announceNetworkSpeed:
+		"""Cancel a pending speed measurement when another command is used."""
+		if not gesture.isModifier and gesture.script != self.script_announceNetworkSpeed:
 			self._cancelPendingNetworkSample()
-		if self._layerLevel == 1:
-			gestureScript = gesture.script
-			if gestureScript:
-				scriptName = scriptHandler.getScriptName(gestureScript)
-				if scriptName == "layerEntry":
-					# Continue if this is another invocation of layer entry script.
-					return True
-				# Clear layer gesture bindings after handling the gesture here
-				# if entry command must be pressed repeatedly to lock the layer.
-				elif scriptName in self.__layerGestures.values():
-					if not self._lastExecutedLayerScript:
-						self._lastExecutedLayerScript = scriptName
-					if scriptName != self._lastExecutedLayerScript:
-						self._finishLayer()
-					if self._layerExpirationTimer and self._layerExpirationTimer.IsRunning():
-						wx.CallAfter(self._layerExpirationTimer.Stop)
-					self._layerExpirationTimer = wx.PyTimer(self._finishLayer)
-					wx.CallAfter(self._layerExpirationTimer.StartOnce, config.conf["keyboard"]["multiPressTimeout"])
-		if (
-			self._isLayerActive
-			and not gesture.isModifier
-			and self._layerGestureIdentifiers.isdisjoint(gesture.normalizedIdentifiers)
-		):
-			self._finishLayer()
 		return True
-
-	def _finishLayer(self) -> None:
-		"""Leave the resource monitor command layer."""
-		self._isLayerActive = False
-		self._layerLevel = 0
-		self._lastExecutedLayerScript = None
-		for gestureIdentifier in self.__layerGestures:
-			try:
-				self.removeGestureBinding(gestureIdentifier)
-			except KeyError:
-				pass
-
-	@scriptHandler.script(
-		# Translators: Input help mode message for entering the Resource Monitor command layer.
-		description=_("Enter the Resource Monitor command layer."),
-		gesture=_layerEntryGesture,
-	)
-	def script_layerEntry(self, gesture: inputCore.InputGesture):
-		if self._isLayerActive and self._layerLevel == 2:
-			return
-		self.bindGestures(self.__layerGestures)
-		self._isLayerActive = True
-		self._layerLevel += 1
-		if config.conf["resourceMonitor"]["layerEntryOnFirstPress"]:
-			self._layerLevel = 2
-		tones.beep(100 * self._layerLevel, 10)
-		braille.handler.message("Монитор ресурсов и NVIDIA")
-
-	@scriptHandler.script(allowInSleepMode=True)
-	def script_layerExit(self, gesture: inputCore.InputGesture):
-		"""Exit the Resource Monitor command layer."""
-		self._finishLayer()
-		tones.beep(120, 100)
 
 	@scriptHandler.script(
 		gesture="kb:NVDA+shift+0",
@@ -805,7 +704,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		return info
 
 	@scriptHandler.script(
-		gestures=("kb:NVDA+shift+2", "kb:NVDA+shift+5"),
+		gesture="kb:NVDA+shift+2",
 		# Translators: Input help mode message about memory info command in Resource Monitor.
 		description=_(
 			"Presents the used and total space for both physical and virtual ram. "
@@ -920,6 +819,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		queueBackgroundMessage(info, copy=copy)
 
 	@scriptHandler.script(
+		gesture="kb:NVDA+shift+5",
 		# Translators: Input help mode message about network traffic rate command in Resource Monitor.
 		description=_(
 			"Presents receive and send rates for active network interfaces. "
@@ -1125,11 +1025,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return _("Unable to get GPU memory information.")
 		gpuMemoryParts = []
 		for label, item in zip(getGpuLabels(telemetry), telemetry):
-			memoryInfo = formatGpuMemory(item.memoryUsed, item.memoryTotal)
+			memoryInfo = formatGpuMemory(item)
 			if not memoryInfo:
 				continue
 			gpuMemoryParts.append(
-				# Translators: Shows GPU memory usage (example: Intel GPU: 2.00 GB of 8.00 GB used (25%)).
+				# Translators: The GPU name precedes its dedicated and shared memory figures.
 				_("{gpuLabel}: {memoryInfo}.").format(
 					gpuLabel=label,
 					memoryInfo=memoryInfo,
